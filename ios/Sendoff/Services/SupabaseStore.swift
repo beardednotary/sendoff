@@ -15,6 +15,9 @@ enum StoragePath {
         "\(id(sendoff))/\(id(contribution))/\(id(media)).\(ext)"
     }
 
+    /// Everything belonging to one Sendoff sits under this folder, in `uploads` and `processed`.
+    static func folder(_ sendoff: UUID) -> String { id(sendoff) }
+
     private static func id(_ u: UUID) -> String { u.uuidString.lowercased() }
 }
 
@@ -225,10 +228,10 @@ final class SupabaseStore: SendoffStore {
         let path = StoragePath.cover(sendoffID)
         let uploads = client.storage.from("uploads")
         try await uploads.upload(path, data: data, options: FileOptions(contentType: "image/jpeg"))
-        // Once it has opened the row no longer changes, and RLS turns the update into a no-op.
-        let after: [Row] = try await client.from("sendoffs").update(["recipient_photo_path": path])
+        // Once it has opened the row no longer changes: keep_opened_sendoff (0009) refuses the update.
+        let after: [Row]? = try? await client.from("sendoffs").update(["recipient_photo_path": path])
             .eq("id", value: sendoffID).select("recipient_photo_path").execute().value
-        guard after.first?.recipient_photo_path == path else {
+        guard after?.first?.recipient_photo_path == path else {
             _ = try? await uploads.remove(paths: [path])
             throw StoreError.notAllowed
         }
@@ -248,7 +251,7 @@ final class SupabaseStore: SendoffStore {
             }
         }
         struct Row: Decodable { var apple_music_id: String? }
-        // Once it has opened the row no longer changes, and RLS turns the update into a no-op.
+        // Once it has opened the row no longer changes: keep_opened_sendoff (0009) refuses the update.
         let rows: [Row] = try await client.from("sendoffs").update(Patch(song: song)).eq("id", value: sendoffID)
             .select("apple_music_id").execute().value
         guard rows.count == 1, rows[0].apple_music_id == song?.id else { throw StoreError.notAllowed }
@@ -276,17 +279,64 @@ final class SupabaseStore: SendoffStore {
     }
 
     func update(_ s: Sendoff) async throws -> Sendoff {
+        // Written field by field so that clearing the from line or the cover line sends a null
+        // rather than leaving the old text in place. Once it has opened, keep_opened_sendoff (0009)
+        // refuses the update.
         struct Patch: Encodable {
-            var recipient_name: String; var from_line: String?; var cover_message: String?
-            var theme_id: ThemeID; var music_track_id: String?; var moderation: ModerationMode
-            var reveal: RevealPolicy; var closes_at: Date?; var opens_at: Date?
+            let s: Sendoff
+            enum Key: String, CodingKey {
+                case occasion, recipient_name, from_line, cover_message, theme_id, music_track_id
+                case moderation, reveal, closes_at, opens_at, contributor_goal
+            }
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: Key.self)
+                try c.encode(s.occasion, forKey: .occasion)
+                try c.encode(s.recipientName, forKey: .recipient_name)
+                try c.encode(s.fromLine, forKey: .from_line)
+                try c.encode(s.coverMessage, forKey: .cover_message)
+                try c.encode(s.themeID, forKey: .theme_id)
+                try c.encode(s.musicTrackID, forKey: .music_track_id)
+                try c.encode(s.moderation, forKey: .moderation)
+                try c.encode(s.reveal, forKey: .reveal)
+                try c.encode(s.closesAt, forKey: .closes_at)
+                try c.encode(s.opensAt, forKey: .opens_at)
+                try c.encode(s.contributorGoal, forKey: .contributor_goal)
+            }
         }
-        let p = Patch(recipient_name: s.recipientName, from_line: s.fromLine, cover_message: s.coverMessage,
-                      theme_id: s.themeID, music_track_id: s.musicTrackID, moderation: s.moderation,
-                      reveal: s.reveal, closes_at: s.closesAt, opens_at: s.opensAt)
-        let row: SendoffRow = try await client.from("sendoffs").update(p).eq("id", value: s.id)
+        let row: SendoffRow = try await client.from("sendoffs").update(Patch(s: s)).eq("id", value: s.id)
             .select().single().execute().value
         return row.model(organizerName: currentUserName, photo: s.recipientPhotoURL)
+    }
+
+    func delete(sendoff id: UUID) async throws -> Int {
+        // Files first: the storage policies only let the organizer remove them while the Sendoff
+        // row still exists. A file that won't go is left behind rather than keeping the Sendoff;
+        // with the row gone nobody can read it.
+        for bucket in ["uploads", "processed"] {
+            let paths = await files(under: StoragePath.folder(id), in: bucket)
+            for chunk in stride(from: 0, to: paths.count, by: 500) {
+                _ = try? await client.storage.from(bucket).remove(paths: Array(paths[chunk..<min(chunk + 500, paths.count)]))
+            }
+        }
+        return try await client.rpc("delete_sendoff", params: ["p_sendoff": id.uuidString.lowercased()]).execute().value
+    }
+
+    /// Every file under `prefix`, a few folders deep: {sendoff}/cover/x.jpg, {sendoff}/{entry}/x.m4a.
+    private func files(under prefix: String, in bucket: String, depth: Int = 3) async -> [String] {
+        guard depth > 0 else { return [] }
+        var found: [String] = []
+        var offset = 0
+        while true {
+            guard let page = try? await client.storage.from(bucket).list(path: prefix, options: SearchOptions(limit: 1000, offset: offset)) else { break }
+            for item in page {
+                let path = "\(prefix)/\(item.name)"
+                // Folders come back without an id.
+                if item.id == nil { found += await files(under: path, in: bucket, depth: depth - 1) } else { found.append(path) }
+            }
+            if page.count < 1000 { break }
+            offset += page.count
+        }
+        return found
     }
 
     func setState(_ id: UUID, _ state: SendoffState) async throws {

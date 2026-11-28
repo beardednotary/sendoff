@@ -47,7 +47,7 @@ struct HomeView: View {
                 }
             }
             .navigationDestination(for: Sendoff.self) { s in
-                SendoffDetailView(sendoffID: s.id)
+                SendoffDetailView(sendoffID: s.id) { Task { await load() } }
             }
             .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showSignIn, onDismiss: {
