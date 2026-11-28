@@ -13,6 +13,18 @@ change both together.
 | Categories | Lifestyle, Social Networking |
 | Privacy policy | https://sendoffapp.com/privacy |
 
+## Version 1.0.2
+
+Build 4. Keywords, description and screenshots carry over unchanged. Needs migration
+0009_edit_and_delete.sql on the live database (applied 2026-11-28).
+
+**What's New (4000).**
+
+```
+- Edit your Sendoff any time before it opens: their name, the wording, the look, the music and the dates.
+- Delete a Sendoff you don't need. If you paid for it and it hasn't opened, the credit comes back for your next one.
+```
+
 ## Version 1.0.1
 
 Build 3. Keywords, description and screenshots carry over from 1.0 unchanged.
