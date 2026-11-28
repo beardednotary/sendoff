@@ -268,6 +268,9 @@ do $$ begin
   assert (select count(*) from media) = 1, 'a contributor can attach media with the dispatch trigger in place';
 end $$;
 select test_as('aaaaaaaa-0000-0000-0000-000000000001') as _ \gset
+-- Linked before it opens; checked with the other songs below.
+update sendoffs set apple_music_id = '1440818839', apple_music_title = 'Here Comes the Sun', apple_music_artist = 'The Beatles'
+ where slug = 'mr-patel';
 update sendoffs set state = 'open' where slug = 'mr-patel';
 select test_as('dddddddd-0000-0000-0000-000000000004') as _ \gset
 do $$ begin
@@ -325,7 +328,7 @@ end $$;
 -- A linked Apple Music song reaches the recipient only with Plus; the organizer always keeps it
 select test_as('aaaaaaaa-0000-0000-0000-000000000001') as _ \gset
 update sendoffs set apple_music_id = '1440818839', apple_music_title = 'Here Comes the Sun', apple_music_artist = 'The Beatles'
- where slug in ('mr-patel', 'ana-g');
+ where slug = 'ana-g';
 do $$ begin
   begin
     update sendoffs set apple_music_id = 'https://music.apple.com/x', apple_music_title = 'x' where slug = 'ana-g';
@@ -339,6 +342,82 @@ do $$ begin
   assert (select apple_music_id from sendoff_reveal('mr-patel', current_setting('test.key2'))) is null, 'without Plus the recipient gets the stock track';
   assert (select apple_music_id from sendoff_reveal('ana-g', current_setting('test.key4'))) = '1440818839', 'with Plus the recipient gets the song';
   assert (select apple_music_artist from sendoff_reveal('ana-g', current_setting('test.key4'))) = 'The Beatles';
+end $$;
+
+-- An opened Sendoff stays as the recipient saw it; the plan can still rise
+select test_as('aaaaaaaa-0000-0000-0000-000000000001') as _ \gset
+do $$ begin
+  begin
+    update sendoffs set recipient_name = 'Someone else' where slug = 'maria-r';
+    raise exception 'an opened Sendoff was edited';
+  exception when others then
+    assert sqlerrm like '%sendoff_opened%', 'edit after open is refused, got: ' || sqlerrm;
+  end;
+  begin
+    update sendoffs set state = 'collecting' where slug = 'maria-r';
+    raise exception 'an opened Sendoff was reopened';
+  exception when others then
+    assert sqlerrm like '%sendoff_opened%', 'reopening is refused, got: ' || sqlerrm;
+  end;
+  update sendoffs set from_line = 'The class of 2026', cover_message = null, contributor_goal = 30 where slug = 'ana-g';
+  assert (select from_line from sendoffs where slug = 'ana-g') = 'The class of 2026', 'an unopened Sendoff can be edited';
+end $$;
+select test_reset() as _ \gset
+update sendoffs set plan = 'plus', contributor_limit = 100000 where slug = 'mr-patel';
+do $$ begin
+  assert (select plan from sendoffs where slug = 'mr-patel') = 'plus', 'Plus can still be added after it opens';
+  assert (select count(*) from sendoff_open('maria-r', current_setting('test.key'))) = 1, 'opening an open Sendoff again still works';
+end $$;
+
+-- Deleting: only the organizer, and the credit comes back unless it opened
+select test_as('bbbbbbbb-0000-0000-0000-000000000002') as _ \gset
+do $$ begin
+  begin
+    perform delete_sendoff((select id from sendoff_public('jo-moves', current_setting('test.token3'))));
+    raise exception 'someone other than the organizer deleted a Sendoff';
+  exception when others then
+    assert sqlerrm like '%not_organizer%', 'only the organizer deletes, got: ' || sqlerrm;
+  end;
+end $$;
+select test_reset() as _ \gset
+set local role anon;
+do $$ begin
+  begin
+    perform delete_sendoff(gen_random_uuid());
+    raise exception 'anon can call delete_sendoff';
+  exception when insufficient_privilege then null;
+  end;
+end $$;
+reset role;
+
+select test_as('aaaaaaaa-0000-0000-0000-000000000001') as _ \gset
+insert into sendoffs (slug, organizer_id, occasion, recipient_name, state)
+values ('oops-typo', 'aaaaaaaa-0000-0000-0000-000000000001', 'farewell', 'Mraia', 'collecting');
+insert into contributions (sendoff_id, author_id, author_name, body)
+select id, 'aaaaaaaa-0000-0000-0000-000000000001', 'Dan', 'First one in.' from sendoffs where slug = 'oops-typo';
+insert into entitlements (user_id, product_id, source, external_id)
+values ('aaaaaaaa-0000-0000-0000-000000000001', 'sendoff.single', 'storekit', 'tx-3000');
+do $$
+declare e uuid; sid uuid; maria uuid; plus uuid;
+begin
+  select id into e from entitlements where external_id = 'tx-3000';
+  select id into sid from sendoffs where slug = 'oops-typo';
+  perform redeem_entitlement(e, sid);
+  assert (select consumed_by from entitlements where id = e) = sid;
+  assert delete_sendoff(sid) = 1, 'a Sendoff deleted before it opens gives its credit back, entries or not';
+  assert not exists (select 1 from sendoffs where id = sid), 'and is gone';
+  assert (select consumed_by from entitlements where id = e) is null, 'the credit can be spent again';
+
+  select id into maria from sendoffs where slug = 'maria-r';
+  select id into plus from entitlements where external_id = 'tx-1000';
+  assert delete_sendoff(maria) = 0, 'an opened Sendoff with entries keeps its credit spent';
+  assert not exists (select 1 from sendoffs where id = maria), 'and is gone';
+  assert (select consumed_by from entitlements where id = plus) = maria, 'the spent credit still names it';
+end $$;
+select test_reset() as _ \gset
+do $$ begin
+  assert not exists (select 1 from contributions c where not exists (select 1 from sendoffs s where s.id = c.sendoff_id)),
+    'entries go with their Sendoff';
 end $$;
 
 rollback;

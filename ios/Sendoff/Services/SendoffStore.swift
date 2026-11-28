@@ -22,7 +22,12 @@ protocol SendoffStore: AnyObject, Observable {
     // Organizer
     func mySendoffs() async throws -> [Sendoff]
     func create(_ draft: SendoffDraft) async throws -> Sendoff
+    /// Saves the details the organizer can edit (EditSendoffView) while the Sendoff has not opened.
     func update(_ sendoff: Sendoff) async throws -> Sendoff
+    /// Deletes a Sendoff, its entries and their files. Returns how many credits came back: one when
+    /// a paid Sendoff is deleted before it opens, none once it has opened.
+    @discardableResult
+    func delete(sendoff id: UUID) async throws -> Int
     /// Replaces the cover with a framed JPEG on disk, while the Sendoff has not opened.
     func setCover(_ jpeg: URL, for sendoffID: UUID) async throws
     /// Links a song from Apple Music, or removes it with nil, while the Sendoff has not opened.
@@ -186,8 +191,25 @@ final class MockStore: SendoffStore {
 
     func update(_ sendoff: Sendoff) async throws -> Sendoff {
         guard let i = sendoffs.firstIndex(where: { $0.id == sendoff.id }) else { throw StoreError.notFound }
+        guard sendoffs[i].state != .open else { throw StoreError.notAllowed }
         sendoffs[i] = sendoff
         return sendoff
+    }
+
+    // The same rule as delete_sendoff() in 0009_edit_and_delete.sql.
+    func delete(sendoff id: UUID) async throws -> Int {
+        guard let i = sendoffs.firstIndex(where: { $0.id == id }), sendoffs[i].organizerID == currentUserID else { throw StoreError.notFound }
+        var returned = 0
+        if sendoffs[i].state != .open && sendoffs[i].openedAt == nil {
+            for g in grants.indices where grants[g].consumedBy == id {
+                grants[g].consumedBy = nil
+                returned += 1
+            }
+        }
+        sendoffs.remove(at: i)
+        contributionsByID[id] = nil
+        mine[id] = nil
+        return returned
     }
 
     func setState(_ id: UUID, _ state: SendoffState) async throws {

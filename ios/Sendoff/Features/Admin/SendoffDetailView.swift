@@ -8,7 +8,10 @@ struct SendoffDetailView: View {
     @Environment(\.theme) private var theme
     @Environment(\.requestReview) private var requestReview
     @Environment(PurchaseManager.self) private var purchases
+    @Environment(\.dismiss) private var dismiss
     var sendoffID: UUID
+    /// After an edit or a delete, so the library can catch up.
+    var onChange: () -> Void = {}
 
     @State private var sendoff: Sendoff?
     @State private var contributions: [Contribution] = []
@@ -22,6 +25,9 @@ struct SendoffDetailView: View {
     @State private var framing: PhotoToFrame?
     @State private var coverError: String?
     @State private var pickingSong = false
+    @State private var editing = false
+    @State private var confirmDelete = false
+    @State private var deleting = false
 
     var body: some View {
         if let s = sendoff {
@@ -38,7 +44,8 @@ struct SendoffDetailView: View {
                             } else if s.plan == .free, !contributions.isEmpty {
                                 keepLine(s).padding(.top, 18)
                             }
-                            if s.moderation == .review, !pending.isEmpty { review }
+                            // Also after switching from Review to Trust, so nothing waits unseen.
+                            if !pending.isEmpty { review }
                             envelope(s)
                             if !hidden.isEmpty { hiddenSection }
                         }
@@ -84,6 +91,14 @@ struct SendoffDetailView: View {
                     framing = nil
                 }
                 .appTheme()
+            }
+            .sheet(isPresented: $editing) {
+                EditSendoffView(sendoff: s) { saved in sendoff = saved; onChange() }.appTheme()
+            }
+            .confirmationDialog("Delete the Sendoff for \(s.recipientFirstName)?", isPresented: $confirmDelete, titleVisibility: .visible) {
+                Button("Delete", role: .destructive) { Task { await delete(s) } }
+            } message: {
+                Text(deleteMessage(s))
             }
             .sheet(isPresented: $pickingSong) {
                 SongPicker { song in Task { await saveSong(song, for: s.id) } }.appTheme()
@@ -284,8 +299,9 @@ struct SendoffDetailView: View {
     private func menu(_ s: Sendoff) -> some View {
         Menu {
             Button { showPreview = true } label: { Label("Preview the reveal", systemImage: "eye") }
-            // The cover can change until it opens; after that it is what they saw.
+            // Everything can change until it opens; after that it is what they saw.
             if s.state != .open {
+                Button { editing = true } label: { Label("Edit details", systemImage: "pencil") }
                 if let url = s.recipientPhotoURL {
                     Button { Task { await frame(url) } } label: { Label("Adjust cover photo", systemImage: "crop") }
                 }
@@ -314,6 +330,9 @@ struct SendoffDetailView: View {
             if s.state == .sealed {
                 Button { Task { await setState(.collecting) } } label: { Label("Reopen for entries", systemImage: "lock.open") }
             }
+            Divider()
+            Button(role: .destructive) { confirmDelete = true } label: { Label("Delete Sendoff", systemImage: "trash") }
+                .disabled(deleting)
         } label: {
             Image(systemName: "ellipsis")
         }
@@ -346,6 +365,37 @@ struct SendoffDetailView: View {
             await load()
         } catch {
             coverError = "The song didn't save. Check your connection and try again."
+        }
+    }
+
+    /// What goes with it, said plainly. The credit rule is delete_sendoff() in 0009_edit_and_delete.sql.
+    private func deleteMessage(_ s: Sendoff) -> String {
+        let n = contributions.count
+        let first = s.recipientFirstName
+        var parts: [String] = []
+        if n > 0 {
+            parts.append(n == 1 ? "The entry someone added goes with it." : "The \(n) entries people added go with it.")
+        }
+        parts.append(s.state == .open ? "\(first)'s link stops working, so they can't open it again."
+                                       : "The links you've shared stop working.")
+        if s.plan > .free {
+            parts.append(s.state != .open ? "Your credit comes back, to use on another Sendoff."
+                                          : "It has opened, so the credit it used stays spent.")
+        }
+        parts.append("This can't be undone.")
+        return parts.joined(separator: " ")
+    }
+
+    private func delete(_ s: Sendoff) async {
+        deleting = true
+        defer { deleting = false }
+        do {
+            let returned = try await store.delete(sendoff: s.id)
+            if returned > 0 { await purchases.refreshCredits() }
+            onChange()
+            dismiss()
+        } catch {
+            coverError = "It wasn't deleted. Check your connection and try again."
         }
     }
 
